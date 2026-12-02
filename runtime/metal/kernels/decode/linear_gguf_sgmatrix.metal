@@ -376,6 +376,20 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
 // formats in one dispatch, so the small segments do not run as dispatches of
 // their own. The threadgroup's tile picks its segment, and the segment's
 // format picks the decode; every segment takes the same K splits.
+// Function constants 0-2 specialize gguf_decode_sg_fused_l* to the dispatch's segment formats alone.
+constant uint kSgFusedFormat0 [[function_constant(0)]];
+constant uint kSgFusedFormat1 [[function_constant(1)]];
+constant uint kSgFusedFormat2 [[function_constant(2)]];
+template <class Body>
+inline void sg_fused_register_switch(uint format, Body body) {
+  if (kSgFusedFormat2 != kSgFusedFormat1 && format == kSgFusedFormat2)
+    quant_register_format_switch(kSgFusedFormat2, body);
+  else if (kSgFusedFormat1 != kSgFusedFormat0 && format == kSgFusedFormat1)
+    quant_register_format_switch(kSgFusedFormat1, body);
+  else
+    quant_register_format_switch(kSgFusedFormat0, body);
+}
+
 #define GGUF_SG_SEGMENT(i, w0, w1, m) \
   device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
 template <uint L>
@@ -391,7 +405,7 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
   device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;
   const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};
   const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);
-  quant_register_format_switch(p.fmt[s], [&](auto format) {
+  sg_fused_register_switch(p.fmt[s], [&](auto format) {
     typedef decltype(format) F;
     quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
     gguf_sg::decode<F, L, EpNone>(table, sums, w0, w1, meta, out, partials, counters, out, q, local,
@@ -399,6 +413,32 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
                                               reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), &arrival);
   });
 }
+// Dedicated BF16 fused register-tile kernel: 256 B coefs (no 1 KiB lut, no 4 KiB generic coefs, no format switch).
+#define GGUF_SG_BF16_FUSED(L)                                                                                     \
+  kernel void gguf_decode_sg_bf16_fused_l##L(                                                                     \
+      device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+      GGUF_SG_SEGMENT(2, w0a, w1a, ma), GGUF_SG_SEGMENT(5, w0b, w1b, mb), GGUF_SG_SEGMENT(8, w0c, w1c, mc),       \
+      device bfloat *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],                  \
+      device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],              \
+      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                       \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                     \
+    threadgroup gguf_sg::Coef<FmtBF16> coefs[gguf_sg::kCoefs<FmtBF16>];                                          \
+    threadgroup uint arrival;                                                                                     \
+    const uint t0 = p.cols[0] / GGUF_TILE_COLUMNS, t1 = t0 + p.cols[1] / GGUF_TILE_COLUMNS;                      \
+    const uint s = tg.x < t0 ? 0 : tg.x < t1 ? 1 : 2;                                                            \
+    device uchar *w0 = s == 0 ? w0a : s == 1 ? w0b : w0c;                                                        \
+    device uchar *w1 = s == 0 ? w1a : s == 1 ? w1b : w1c;                                                        \
+    device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                         \
+    const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};                              \
+    const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);                                             \
+    gguf_sg::decode<FmtBF16, L, EpNone>(table, sums, w0, w1, meta, out, partials, counters, out, q, local,       \
+                                        tid, sg, lane, nullptr, coefs, &arrival);                                \
+  }
+GGUF_SG_BF16_FUSED(1)
+GGUF_SG_BF16_FUSED(2)
+GGUF_SG_BF16_FUSED(3)
+GGUF_SG_BF16_FUSED(4)
+#undef GGUF_SG_BF16_FUSED
 #define GGUF_SG_FUSED(L)                                                                                          \
   kernel void gguf_decode_sg_fused_l##L(                                                                   \
       device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \

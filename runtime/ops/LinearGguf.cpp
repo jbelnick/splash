@@ -557,8 +557,16 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
     std::vector<metal::MetalBuffer> bindings{b.scratch.input, b.scratch.sums};
     const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_decode_sg_fused" + suffix, std::move(bindings), params,
-              {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    const bool allBf16 =
+        std::all_of(order.begin(), order.end(), [](const QuantizedSegment *s) { return s->formatId == GGUF_FMT_BF16; });
+    if (allBf16) {
+      graph.add("gguf_decode_sg_bf16_fused" + suffix, std::move(bindings), params,
+                {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    } else {
+      graph.add("gguf_decode_sg_fused" + suffix, std::move(bindings), params,
+                {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+      specializeFormats(graph, order);
+    }
     return;
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
