@@ -607,6 +607,18 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
   return row;
 }();
 
+// Large Apple9 GPUs (40-core M4 Max): cap multi-lane decode attention splits at
+// 19 threadgroups per 4 cores for both 8-row and 16-row lanes. Measured on
+// attention-sweep (Inkling int8 KV, 512..16384 tokens): cuts 4-lane sliding
+// window attention by 18-35% (R8) / 25% (R16) and 4-lane full attention by
+// 8-20% (R8) / 7-27% (R16) at 512..4096 tokens, flat at 16K and L=1.
+inline constexpr AttentionCalibration kApple9LargeAttention = [] {
+  AttentionCalibration row = kApple9Attention;
+  row.decodeThreadgroupsPerFourCores = 19;
+  row.decodeWideThreadgroupsPerFourCores = 19;
+  return row;
+}();
+
 // On a 10-core M4 one split per 64 pages leaves every case within the A/A
 // spread (0.7%), where one per 32 takes 1.8% more on the 35B's 512-row chunk
 // after 4K tokens. Larger Apple9 GPUs, unmeasured, keep 32.
@@ -728,8 +740,9 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   const uint32_t cores = device.plannedGpuCores();
   const GpuClass gpu = device.gpuClass();
   AttentionCalibration attention =
-      gpu != GpuClass::Apple9 ? kApple10Attention
-                              : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
+      gpu != GpuClass::Apple9          ? kApple10Attention
+      : cores <= kApple9SmallGpuCores  ? kApple9SmallAttention
+                                       : kApple9LargeAttention;
   attention.cores = cores;
   attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
