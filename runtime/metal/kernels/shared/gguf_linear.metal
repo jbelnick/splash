@@ -310,6 +310,108 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
 
+// Specialized BF16 64-row prefill tile: cooperative 64x64x64 matmul2d across 4 simdgroups (32 FP32
+// accumulators/thread vs 64 in the 128-row tile, 2x row tiles across 40 cores). Stages into threadgroup half
+// bit-identically with dequant32<FmtBF16> so prefill matches staged decode tiles bit-for-bit.
+template <GgufEpilogue Ep = EpNone>
+inline void gguf_prefill_bf16_m64_tile(device bfloat *input, device uchar *w0, device uchar *meta,
+                                       device bfloat *output, uint input_size, uint output_origin, uint rows,
+                                       threadgroup half *stage, uint simd_lane, uint simd_group, uint out_stride,
+                                       uint out_offset, device bfloat *aux = nullptr) {
+  constexpr ushort TileM = 64, TileN = GGUF_TILE_COLUMNS, KS = GGUF_PREFILL_STEP, GPS = KS / 32;
+  static_assert(TileN * GPS == GGUF_PREFILL_THREADS, "one 32-element group per thread");
+  const uint thread_index = simd_group * 32 + simd_lane;
+  auto a = tensor(input, dextents<int, 2>{int(input_size), TileM}, array<int, 2>{1, int(input_size)});
+  constexpr auto descriptor =
+      matmul2d_descriptor(TileM, TileN, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<4>> operation;
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, TileN},
+                                                                array<int, 2>{1, KS});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * TileN, dextents<int, 2>{KS, TileN},
+                                                                array<int, 2>{1, KS});
+  auto a0 = a.template slice<KS, TileM>(0, 0);
+  auto b0 = bt0.slice<KS, TileN>(0, 0), b1 = bt1.slice<KS, TileN>(0, 0);
+  auto acc = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+  gguf_zero(acc);
+  const uint groups = input_size / 32, units = groups / FmtBF16::MetaGroups;
+  const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
+  const uint col = thread_index % TileN, gi = thread_index / TileN;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row + col) * FmtBF16::P0;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row + col) * FmtBF16::MetaBytes;
+  const uint steps = input_size / KS;
+  FmtBF16::Payload packed = FmtBF16::load(tw0 + ulong(gi) * QUANT_TILE_ROWS * FmtBF16::P0, nullptr);
+  float g_scale = FmtBF16::loadMeta(tmeta);
+  for (uint step = 0; step < steps; ++step) {
+    const uint buffer = step & 1;
+    threadgroup half4 *d4 = reinterpret_cast<threadgroup half4 *>(stage + buffer * (KS * TileN) + col * KS + gi * 32);
+    if (g_scale == 1.0f) {
+      d4[0] = half4(float4(as_type<bfloat4>(packed.a.xy)));
+      d4[4] = half4(float4(as_type<bfloat4>(packed.a.zw)));
+      d4[1] = half4(float4(as_type<bfloat4>(packed.b.xy)));
+      d4[5] = half4(float4(as_type<bfloat4>(packed.b.zw)));
+      d4[2] = half4(float4(as_type<bfloat4>(packed.c.xy)));
+      d4[6] = half4(float4(as_type<bfloat4>(packed.c.zw)));
+      d4[3] = half4(float4(as_type<bfloat4>(packed.d.xy)));
+      d4[7] = half4(float4(as_type<bfloat4>(packed.d.zw)));
+    } else {
+      d4[0] = half4(float4(as_type<bfloat4>(packed.a.xy)) * g_scale);
+      d4[4] = half4(float4(as_type<bfloat4>(packed.a.zw)) * g_scale);
+      d4[1] = half4(float4(as_type<bfloat4>(packed.b.xy)) * g_scale);
+      d4[5] = half4(float4(as_type<bfloat4>(packed.b.zw)) * g_scale);
+      d4[2] = half4(float4(as_type<bfloat4>(packed.c.xy)) * g_scale);
+      d4[6] = half4(float4(as_type<bfloat4>(packed.c.zw)) * g_scale);
+      d4[3] = half4(float4(as_type<bfloat4>(packed.d.xy)) * g_scale);
+      d4[7] = half4(float4(as_type<bfloat4>(packed.d.zw)) * g_scale);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (step + 1 < steps) {
+      const ulong g = ulong(step + 1) * GPS + gi;
+      packed = FmtBF16::load(tw0 + g * QUANT_TILE_ROWS * FmtBF16::P0, nullptr);
+      const uint unit = uint(g / FmtBF16::MetaGroups);
+      if (unit != (step * GPS + gi) / FmtBF16::MetaGroups)
+        g_scale = FmtBF16::loadMeta(tmeta + ulong(unit) * QUANT_TILE_ROWS * FmtBF16::MetaBytes);
+    }
+    auto a_slice = a.template slice<KS, TileM>(step * KS, 0);
+    if (buffer) operation.run(a_slice, b1, acc);
+    else operation.run(a_slice, b0, acc);
+  }
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    const auto index = acc.get_multidimensional_index(i);
+    const uint row = uint(index[1]);
+    if (row >= rows) continue;
+    const ulong o = ulong(row) * out_stride + out_offset + output_origin + uint(index[0]);
+    output[o] = gguf_epilogue<Ep>(float(acc[i]), aux, o);
+  }
+}
+kernel void gguf_prefill_bf16_m64_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,
+                                    device bfloat *output [[buffer(10)]],
+                                    constant GgufPrefillSegmentsParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) {
+  threadgroup half stage[kPrefillStages];
+  GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);
+  (void)w1;
+  const uint first = group.x * 64u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_bf16_m64_tile<EpNone>(input + ulong(first) * p.input_size, w0, meta,
+                                     output + ulong(first) * p.out_stride, p.input_size,
+                                     local * GGUF_TILE_COLUMNS, rows, stage, simd_lane, simd_group,
+                                     p.out_stride, p.offset[s]);
+}
+#define GGUF_PREFILL_BF16_M64_EP(ep, Ep)                                                                            \
+  kernel void gguf_prefill_bf16_m64_##ep(GGUF_PREFILL_BUFFERS, device bfloat *aux [[buffer(5)]],                    \
+                                         constant GgufPrefillParams &p [[buffer(6)]], GGUF_PREFILL_THREAD) {        \
+    threadgroup half stage[kPrefillStages];                                                                         \
+    (void)w1;                                                                                                       \
+    const uint first = group.x * 64u, rows = p.rows > first ? p.rows - first : 0;                                   \
+    gguf_prefill_bf16_m64_tile<Ep>(input + ulong(first) * p.input_size, w0, meta,                                   \
+                                   output + ulong(first) * p.out_stride, p.input_size,                              \
+                                   group.y * GGUF_TILE_COLUMNS, rows, stage, simd_lane, simd_group,                 \
+                                   p.out_stride, p.out_offset, aux + ulong(first) * p.out_stride);                  \
+  }
+GGUF_PREFILL_BF16_M64_EP(r, EpResidual)
+GGUF_PREFILL_BF16_M64_EP(g, EpUpWithGate)
+#undef GGUF_PREFILL_BF16_M64_EP
+
 // The dense instances (ops::DenseLinear), of a vision image's quantized format, Q8_0: each sum through the dense
 // epilogue (kernels/common/dense_epilogue.h) with the output's bias, and LayerScale for the scaled residual (buffer
 // 6, bias for the rest, which read none), into bf16 rows or the fp32 residual rows of p.output_size columns, for

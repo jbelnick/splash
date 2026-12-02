@@ -473,8 +473,11 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
         bindings.insert(bindings.end(), {s.plane0, s.plane1Slot(), s.meta});
       }
       bindings.push_back(b.output);
-      graph.add(prefillKernel(group.front()->name(), epilogue), std::move(bindings), params,
-                {rowTiles, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_PREFILL_THREADS, 1, 1});
+      const bool bf16M64 = format == GGUF_FMT_BF16;
+      const uint32_t tilesM = bf16M64 ? (w.rows + 63u) / 64u : rowTiles;
+      graph.add(bf16M64 ? std::string("gguf_prefill_bf16_m64_") + epilogue
+                        : prefillKernel(group.front()->name(), epilogue),
+                std::move(bindings), params, {tilesM, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_PREFILL_THREADS, 1, 1});
     }
     return;
   }
@@ -482,12 +485,18 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     std::vector<metal::MetalBuffer> bindings{b.input, s.plane0, s.plane1Slot(), s.meta, b.output};
     if (w.epilogue != LinearEpilogue::None) bindings.push_back(epilogueInput(b, w.epilogue));
     const GgufPrefillParams params{k, w.rows, n, s.columnOffset};
-    const metal::DispatchSize groups{rowTiles, s.outputSize / GGUF_TILE_COLUMNS, 1};
-    if (p.planeInputs())
+    if (p.planeInputs()) {
+      const metal::DispatchSize groups{rowTiles, s.outputSize / GGUF_TILE_COLUMNS, 1};
       graph.add(leadingInputsInstance(prefillKernel(s.name(), epilogue)), std::move(bindings),
                 GgufPrefillLeadingParams{params, p.planeInputs()}, groups, {GGUF_PREFILL_THREADS, 1, 1});
-    else
+    } else if (s.formatId == GGUF_FMT_BF16) {
+      const metal::DispatchSize groups{(w.rows + 63u) / 64u, s.outputSize / GGUF_TILE_COLUMNS, 1};
+      graph.add(std::string("gguf_prefill_bf16_m64_") + epilogue, std::move(bindings), params, groups,
+                {GGUF_PREFILL_THREADS, 1, 1});
+    } else {
+      const metal::DispatchSize groups{rowTiles, s.outputSize / GGUF_TILE_COLUMNS, 1};
       graph.add(prefillKernel(s.name(), epilogue), std::move(bindings), params, groups, {GGUF_PREFILL_THREADS, 1, 1});
+    }
   }
 }
 
