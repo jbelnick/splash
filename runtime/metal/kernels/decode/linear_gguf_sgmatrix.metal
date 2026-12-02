@@ -92,6 +92,8 @@ inline bfloat2 operand(typename F::Chunk ch, uint f, threadgroup const bfloat2 *
     return as_type<bfloat2>(F::codes(ch)[f] + S::Operand * 0x00010001u);   // Operand in both halves
   } else if constexpr (F::Kind == QuantCodebook) {
     return lut[(F::indices(ch) >> (8 * f)) & 0xFFu];
+  } else if constexpr (F::Kind == QuantFP4) {
+    return quant_fp4_bfloat2(uchar((F::indices(ch) >> (8 * f)) & 0xFFu));
   } else if constexpr (F::Kind == QuantInt8) {
     const uint2 v = F::values(ch);
     return bfloat2(float2(as_type<char2>(ushort((f < 2 ? v.x : v.y) >> (16 * (f & 1))))));

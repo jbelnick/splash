@@ -122,7 +122,7 @@ inline void ane_ffn_gguf_values(thread float (&value)[4], device uchar *plane0, 
     const uint a = h ? pairs.z : pairs.x, b = h ? pairs.w : pairs.y;
     const float4 code = float4(a & 0xFFFFu, a >> 16, b & 0xFFFFu, b >> 16) - float(F::Zero);
     v = F::Zero ? code * s : fma(code, float4(s), float4(m));
-  } else if constexpr (F::Kind == QuantCodebook) {
+  } else if constexpr (F::Kind == QuantCodebook || F::Kind == QuantFP4) {
     const uchar4 bytes = as_type<uchar4>(F::indices(q));
     const uint a = h ? bytes.z : bytes.x, b = h ? bytes.w : bytes.y;
     v = float4(F::value(a & 15), F::value(a >> 4), F::value(b & 15), F::value(b >> 4)) * s;

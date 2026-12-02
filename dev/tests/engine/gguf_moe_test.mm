@@ -959,8 +959,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
                            dispatch.threadgroups.y == plan.maximumTiles())),
             label + ": " + dispatch.pipelineName + " runs another grid than its live tiles");
     const std::string_view pass = withoutSlices(dispatch.pipelineName);
-    gateUpPasses += pass.ends_with("_gate_up") || pass.ends_with("_gate_up_mixed");
-    downPasses += pass.ends_with("_down");
+    gateUpPasses += pass.ends_with("_gate_up") || pass.ends_with("_gate_up_mixed") || pass.ends_with("_gate_up_nt");
+    downPasses += pass.ends_with("_down") || pass.ends_with("_down_nt");
     int8Passes += pass.starts_with("moe_expert_int8_");
   }
   const bool int8 = int8Passes != 0;

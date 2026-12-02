@@ -38,7 +38,23 @@ using namespace metal;
 //   QuantFloat16   values(Chunk) -> uint4, pair p in component p with e0 at
 //                  bits 0..15 and e1 at 16..31, each of the format's 16-bit
 //                  Value type (bfloat or half); value = s * the Value
-enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantInt8, QuantGrid, QuantFloat8, QuantFloat16 };
+enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantFP4, QuantInt8, QuantGrid, QuantFloat8, QuantFloat16 };
+
+// Constant-memory FP4 E2M1 pair tables (1 KiB each): zero threadgroup memory, zero startup fill/barrier,
+// bit-exact with threadgroup quant_pair_table (entry i = (kFP4Values[i & 15], kFP4Values[i >> 4])).
+#define QUANT_FP4_PAIR_ROW(T, h)                                                                            \
+  T(0, h), T(1, h), T(2, h), T(3, h), T(4, h), T(6, h), T(8, h), T(12, h),                                  \
+  T(0, h), T(-1, h), T(-2, h), T(-3, h), T(-4, h), T(-6, h), T(-8, h), T(-12, h)
+#define QUANT_FP4_PAIR_TABLE(T)                                                                             \
+  QUANT_FP4_PAIR_ROW(T, 0), QUANT_FP4_PAIR_ROW(T, 1), QUANT_FP4_PAIR_ROW(T, 2), QUANT_FP4_PAIR_ROW(T, 3),  \
+  QUANT_FP4_PAIR_ROW(T, 4), QUANT_FP4_PAIR_ROW(T, 6), QUANT_FP4_PAIR_ROW(T, 8), QUANT_FP4_PAIR_ROW(T, 12), \
+  QUANT_FP4_PAIR_ROW(T, 0), QUANT_FP4_PAIR_ROW(T, -1), QUANT_FP4_PAIR_ROW(T, -2), QUANT_FP4_PAIR_ROW(T, -3),\
+  QUANT_FP4_PAIR_ROW(T, -4), QUANT_FP4_PAIR_ROW(T, -6), QUANT_FP4_PAIR_ROW(T, -8), QUANT_FP4_PAIR_ROW(T, -12)
+constant constexpr half2 kFP4PairHalf2[256] = {QUANT_FP4_PAIR_TABLE(half2)};
+constant constexpr bfloat2 kFP4PairBFloat2[256] = {QUANT_FP4_PAIR_TABLE(bfloat2)};
+#undef QUANT_FP4_PAIR_TABLE
+#undef QUANT_FP4_PAIR_ROW
+inline bfloat2 quant_fp4_bfloat2(uchar b) { return kFP4PairBFloat2[b]; }
 
 // The E4M3 bytes at bits 0..7 and 16..23 of `pair` (sign, four exponent bits of bias 7, three mantissa bits) as
 // halves 2^-8 times their values, exactly: the byte's seven magnitude bits placed so that its exponent field is
@@ -461,7 +477,7 @@ typedef FmtQ5<GGUF_FMT_Q51, FmtQ41> FmtQ51;
 // MXFP4: plane0 codebook indices; meta the E8M0 exponent e per group. value = 2^(e - 128) * kFP4Values, whose
 // entries are twice the E2M1 values (llama.cpp's GGML_E8M0_TO_FP32_HALF, 2^-128 and 2^-127 subnormal).
 struct FmtMXFP4 {
-  QUANT_FORMAT(GGUF_FMT_MXFP4, QuantCodebook, 0, 32, false);
+  QUANT_FORMAT(GGUF_FMT_MXFP4, QuantFP4, 0, 32, false);
   struct Payload { uint4 a; }; typedef uint Chunk; typedef uchar Meta; typedef float Scale;
   static half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
@@ -475,7 +491,7 @@ struct FmtMXFP4 {
 // of group j), then the tensor's FP32 scale g. value = g * e4m3 * E2M1 = kFP4Values (twice E2M1) * (g / 2 * e4m3),
 // whose scale is (128 g) * quant_e4m3, rounded once to float.
 struct FmtNVFP4 {
-  QUANT_FORMAT(GGUF_FMT_NVFP4, QuantCodebook, 0, 16, false);
+  QUANT_FORMAT(GGUF_FMT_NVFP4, QuantFP4, 0, 16, false);
   struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { packed_uint4 sc; float g; }; typedef float Scale;
   static half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
@@ -491,7 +507,7 @@ struct FmtNVFP4 {
 // NVFP4_64: NVFP4's codes and value in 64-element blocks (a row that is not whole 256-element ones); meta the 4
 // E4M3 scales of the unit's 16-groups (bytes 2j, 2j + 1 of group j), then g.
 struct FmtNVFP464 {
-  QUANT_FORMAT(GGUF_FMT_NVFP464, QuantCodebook, 0, 16, false);
+  QUANT_FORMAT(GGUF_FMT_NVFP464, QuantFP4, 0, 16, false);
   struct Payload { uint4 a; }; typedef uint Chunk; struct Meta { uint sc; float g; }; typedef float Scale;
   static half value(uint i) { return half(kFP4Values[i]); }
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }

@@ -29,6 +29,10 @@ inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *t
     const uchar4 b = as_type<uchar4>(F::indices(q));
     lo = half4(half2(vec<S, 2>(tl[b.x]) * S(k.s.x)), half2(vec<S, 2>(tl[b.y]) * S(k.s.x)));
     hi = half4(half2(vec<S, 2>(tl[b.z]) * S(k.s.y)), half2(vec<S, 2>(tl[b.w]) * S(k.s.y)));
+  } else if constexpr (F::Kind == QuantFP4) {
+    const uchar4 b = as_type<uchar4>(F::indices(q));
+    lo = half4(half2(float2(kFP4PairHalf2[b.x]) * k.s.x), half2(float2(kFP4PairHalf2[b.y]) * k.s.x));
+    hi = half4(half2(float2(kFP4PairHalf2[b.z]) * k.s.y), half2(float2(kFP4PairHalf2[b.w]) * k.s.y));
   } else if constexpr (F::Kind == QuantInt8) {
     typedef typename F::Scale S;
     const uint2 v = F::values(q);

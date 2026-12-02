@@ -170,10 +170,17 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                                                     slots, slots)};
   };
   const BlockExpertProjection gate = sharedOf(weights.gate), up = sharedOf(weights.up), down = sharedOf(weights.down);
-  // One pair table where gate and up share their formats, one each otherwise.
+  // One pair table where gate and up share their formats, one each otherwise;
+  // zero tables (_nt) for s0 passes whose formats need no codebook pair table (e.g. NVFP4, MXFP4).
+  const auto needsTable = [](uint32_t fmt) noexcept {
+    return fmt == GGUF_FMT_IQ4NL || fmt == GGUF_FMT_IQ4XS;
+  };
   const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
+  const bool gateUpNoTable = shape.sharedSlices == 0 && !needsTable(gate.routed.formatId) && !needsTable(up.routed.formatId);
+  const bool downNoTable = shape.sharedSlices == 0 && !needsTable(down.routed.formatId);
   const std::string activation(compiledRouting(shape).activationSuffix);
-  graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
+  const std::string gateUpKind = gateUpNoTable ? "_gate_up_nt" : (mixed ? "_gate_up_mixed" : "_gate_up");
+  graph.add(kernel(gateUpPartitions) + gateUpKind + slices + activation,
             {plan.narrow() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
              gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
              up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
@@ -185,7 +192,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
-  graph.add(kernel(downPartitions) + "_down" + slices,
+  graph.add(kernel(downPartitions) + (downNoTable ? "_down_nt" : "_down") + slices,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
