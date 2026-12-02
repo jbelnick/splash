@@ -684,6 +684,11 @@ inline constexpr MoePartitionLaw kApple10MoePartitions{kApple10StagedLaw.tile, 1
 // M5 Ultra, whose 15 GB/s a core (1.2 TB/s over 80 cores) is the Pros' rather
 // than the Max's. 1.7.5: derive the edge per core.
 inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile, 2, 12};
+// Large Apple9 GPUs (40-core M4 Max) with zero-table 8 KiB / 16 KiB MoE tiles:
+// gguf-moe-benchmark partitions on Inkling-2-Mini's 2304x1152x128x8 NVFP4 shape
+// measured 2/2 K-partitions 2.6-9.2% faster from 16..64 threadgroups/core
+// (3..8 rows) and 0-8.5% slower at 1..2 rows (8..14.6 threadgroups/core).
+inline constexpr MoePartitionLaw kApple9LargeMoePartitions{{4, 0, 2}, 4, 16};
 
 // A step of at most MoeCalibration::narrowRows rows reads its rows in place,
 // each staged expert tile multiplying all of them (16 at 9 to 16 rows) however
@@ -728,6 +733,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
+  else if (gpu == GpuClass::Apple9 && cores > kApple9SmallGpuCores) moe.partitions = kApple9LargeMoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   if (gpu != GpuClass::Apple9)
     return {cores,
