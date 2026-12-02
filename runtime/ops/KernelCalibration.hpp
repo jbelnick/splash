@@ -294,6 +294,10 @@ inline constexpr SplitTier kRegisterTiers[] = {{4, 256}, {32, 1024}, {3, 512, 16
 // [576 x 2304] 2-14% less on a 16-core M5 Pro, where Inkling's own grids
 // split as before.
 inline constexpr SplitTier kApple10RegisterTiers[] = {{2, 256}, {32, 1024}, {3, 512, 16}};
+// Large Apple9 GPUs (40-core M4 Max): filling 40 cores once (1 TG/core) avoids
+// over-splitting Inkling's BF16 projections (Q|gate|rel S1 vs S2: -7..12%,
+// K|V and O S2 vs S8: -9..18% across R8..R24).
+inline constexpr SplitTier kApple9LargeRegisterTiers[] = {{1, 256}, {1, 512, 16}};
 
 // The column tile splits K only while its threadgroups times their bits per
 // weight hold fewer than 4.5 a core (fewer threadgroups than cores in 4-bit
@@ -439,6 +443,11 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .decodeInt8FromRows = kNever,
     .prefillInt8 = false,
 };
+inline constexpr ProjectionCalibration kApple9LargeProjection = [] {
+  ProjectionCalibration row = kApple9Projection;
+  row.registerSplits = TierLaw{kApple9LargeRegisterTiers};
+  return row;
+}();
 inline constexpr ProjectionCalibration kApple10Projection{
     .columnSplits = kColumnLaw,
     .registerSplits = TierLaw{kApple10RegisterTiers},
@@ -735,8 +744,8 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
-  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
-          device.memoryBytesPerSecond};
+  return {cores, cores > kApple9SmallGpuCores ? kApple9LargeProjection : kApple9Projection, kApple9FloatTile,
+          kApple9DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
 }
 
 } // namespace splash::ops
